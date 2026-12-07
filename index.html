@@ -251,6 +251,35 @@ function loadDatabase() {
   for (const p of db.solar.panels) { p.priceStatus = 'RETAIL SNAPSHOT'; p.quoteDate = '2026-10-04'; }
   for (const p of db.solar.inverters) { p.priceStatus = 'RETAIL SNAPSHOT'; p.quoteDate = '2026-10-04'; }
   for (const p of db.solar.batteries) { p.priceStatus = 'RETAIL SNAPSHOT'; p.quoteDate = '2026-10-04'; }
+
+  // GENERIC solar sizes (loadDatabase.m: db.solar.generic), used ONLY by Quick Solar Sizing when no market item fits.
+  // Typical datasheet values for each size class (not a specific model) and ESTIMATED prices (not quotes).
+  {
+    const gSrc = 'Generic size: typical datasheet values for this class, not a specific model';
+    const g = { panels: [], inverters: [], batteries: [] };
+    g.panels.push(Object.assign({}, db.solar.panels[0], { name: 'Generic 550 W mono panel (typical)', pmax: 550, voc: 49.9, isc: 14.0, vmp: 41.9, imp: 13.13,
+      eff: 21.3, length: 2.279, width: 1.134, noct: 45, gammaP: -0.0035, betaVoc: -0.0027, price: 105, source: gSrc, priceStatus: 'ESTIMATE', quoteDate: '-' }));
+    const gi = [
+      ['Generic 10 kW single-phase hybrid inverter (48 V battery)', 'Single phase', 10, 13.0, 500, 125, 425, 2, 4, 26, 34, 40, 60, 210, 1500],
+      ['Generic 15 kW three-phase hybrid inverter (HV battery)', 'Three phase', 15, 22.5, 1000, 160, 850, 2, 4, 30, 40, 150, 800, 50, 2600],
+      ['Generic 20 kW three-phase hybrid inverter (HV battery)', 'Three phase', 20, 30.0, 1000, 160, 850, 2, 4, 30, 40, 150, 800, 60, 3200],
+      ['Generic 30 kW three-phase hybrid inverter (HV battery)', 'Three phase', 30, 45.0, 1000, 160, 850, 3, 6, 30, 40, 150, 800, 90, 4500],
+      ['Generic 50 kW three-phase hybrid inverter (HV battery)', 'Three phase', 50, 75.0, 1000, 160, 850, 4, 8, 30, 40, 150, 800, 150, 6800],
+      ['Generic 100 kW three-phase hybrid inverter (HV battery)', 'Three phase', 100, 150.0, 1000, 160, 850, 8, 16, 30, 40, 150, 800, 280, 12500]];
+    for (const r of gi) {
+      g.inverters.push(Object.assign({}, db.solar.inverters[0], { name: r[0], phase: r[1], acKW: r[2], maxPVkW: r[3], maxDCV: r[4], mpptMin: r[5], mpptMax: r[6],
+        mpptCount: r[7], maxStrings: r[8], maxOpA: r[9], maxIscA: r[10], battVmin: r[11], battVmax: r[12], maxBattA: r[13], maxChargeA: r[13], price: r[14],
+        source: gSrc, mfrSource: '-', priceStatus: 'ESTIMATE', quoteDate: '-' }));
+    }
+    const gb = [['Generic 48 V LiFePO4 battery 15 kWh (51.2 V)', 15.36, 13.82, 51.2, 200, 2000],
+      ['Generic HV LiFePO4 battery rack 30 kWh (409.6 V)', 30.72, 27.65, 409.6, 100, 9000]];
+    for (const r of gb) {
+      g.batteries.push(Object.assign({}, db.solar.batteries[0], { name: r[0], chem: 'LiFePO4', nomKWh: r[1], usableKWh: r[2], nomV: r[3], dod: 0.9, maxDischA: r[4],
+        price: r[5], source: gSrc, mfrSource: '-', priceStatus: 'ESTIMATE', quoteDate: '-' }));
+    }
+    g.note = 'Generic sizes are typical values for each size class with ESTIMATED prices. They are used only when no market item in the database fits the load. Replace them with real datasheets and quotes before buying.';
+    db.solar.generic = g;
+  }
   for (const t of db.wind.turbines) { t.quoteDate = '2026-10-04'; if (t.price <= 0) t.quoteDate = '-'; }
   db.bio.quoteDate = '2026-10-04';
 
@@ -2248,7 +2277,8 @@ function uiTheme() {
 
 // ------------------------------------------------------------------ quickSolarSizing.m
 // Daily load + peak in -> area, series x parallel, minimum battery, recommended equipment (solar only).
-// Same equations as solarDesign; tries every panel / inverter (up to 6 identical blocks) / battery and keeps the cheapest set that passes.
+// Same equations as solarDesign; tries every panel / inverter (up to 10 identical blocks) / battery, market items and the
+// GENERIC typical sizes (db.solar.generic), and keeps: at most 3 inverters if possible, fewest generic items, lowest cost.
 function quickSolarSizing(inp, db) {
   const D = db.solar;
   const d = { dailyKWh: NaN, peakKW: NaN, city: 'Beirut', phase: 'Single phase', backupH: 12, critShare: 1 };
@@ -2256,11 +2286,12 @@ function quickSolarSizing(inp, db) {
   for (const k in d) q[k] = (inp && inp[k] !== undefined && inp[k] !== null && inp[k] !== '') ? inp[k] : d[k];
   const Q = { ok: false, message: '', input: q, nInv: 0, series: 0, parallel: 0, panels: 0, kWp: 0, reqKWp: 0, psh: 0, panelArea: 0, footprint: 0,
     footprintPerPanel: 0, annualGen: 0, vString: 0, vocString: 0, iArray: 0, battMinKWh: 0, battCritKWh: 0, battUnits: 0, battKWh: 0, battUsableKWh: 0,
-    panel: null, inverter: null, battery: null, costLines: [], equipmentCost: 0, arrayText: '', inverterText: '', batteryText: '', rows: [], candidates: [], battCandidates: [] };
+    panel: null, inverter: null, battery: null, costLines: [], equipmentCost: 0, arrayText: '', inverterText: '', batteryText: '', rows: [], candidates: [], battCandidates: [],
+    genericPanel: false, genericInverter: false, genericBattery: false, usesGeneric: false, note: '' };
   if (!(isFinite(q.dailyKWh) && q.dailyKWh > 0)) { Q.message = 'Enter a daily load above 0 kWh/day.'; return Q; }
   if (!(isFinite(q.peakKW) && q.peakKW > 0)) { Q.message = 'Enter a peak load above 0 kW.'; return Q; }
   if (q.peakKW < q.dailyKWh / 24 - 1e-9) {
-    Q.message = 'The peak (' + q.peakKW.toFixed(2) + ' kW) is below the average power (' + (q.dailyKWh / 24).toFixed(2) + ' kW = daily load / 24). The peak must be at least the average.';
+    Q.message = 'The peak (' + fx(q.peakKW, 2) + ' kW) is below the average power (' + fx((q.dailyKWh / 24), 2) + ' kW = daily load / 24). The peak must be at least the average.';
     return Q;
   }
   if (q.backupH < 0 || q.critShare < 0 || q.critShare > 1) { Q.message = 'Backup hours must be 0 or more, and the backup share between 0 and 1.'; return Q; }
@@ -2274,20 +2305,29 @@ function quickSolarSizing(inp, db) {
     m = /^(\d+) modules in 1 string$/.exec(S.stringText);
     return [+m[1], 1];
   };
-  const minNomV = Math.min.apply(null, D.batteries.map(b => b.nomV));
+  // equipment pools: market items first, then the GENERIC sizes (db.solar.generic)
+  const G = D.generic || { panels: [], inverters: [], batteries: [] };
+  const PAN = D.panels.concat(G.panels), INV = D.inverters.concat(G.inverters), BAT = D.batteries.concat(G.batteries);
+  const genP = PAN.map((x, i) => i >= D.panels.length), genI = INV.map((x, i) => i >= D.inverters.length), genB = BAT.map((x, i) => i >= D.batteries.length);
+  const dbQ = Object.assign({}, db, { solar: Object.assign({}, D, { panels: PAN, inverters: INV, batteries: BAT }) });
+  const needBatt = q.backupH > 0 && q.critShare > 0;
+  const maxBlocks = 10, maxPreferred = 3;
+  const keyLess = (a, b) => { for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 1e-9) return a[i] < b[i]; return false; };
   let best = null;
-  for (let ip = 0; ip < D.panels.length; ip++) {
-    for (let iv = 0; iv < D.inverters.length; iv++) {
-      const inv = D.inverters[iv];
-      if (inv.phase !== q.phase) { Q.candidates.push([D.panels[ip].name, inv.name, '-', '-', '-', '-', 'Wrong phase']); continue; }
+  for (let ip = 0; ip < PAN.length; ip++) {
+    for (let iv = 0; iv < INV.length; iv++) {
+      const inv = INV[iv];
+      if (inv.phase !== q.phase) { Q.candidates.push([PAN[ip].name, inv.name, '-', '-', '-', '-', 'Wrong phase']); continue; }
+      const okV = BAT.map(b => b.nomV >= inv.battVmin && b.nomV <= inv.battVmax);
+      if (needBatt && !okV.some(x => x)) { Q.candidates.push([PAN[ip].name, inv.name, '-', '-', '-', '-', 'No battery matches its battery voltage']); continue; }
       let found = false, why = '', k, S, ser, par;
-      for (k = 1; k <= 6; k++) {
+      for (k = 1; k <= maxBlocks; k++) {
         const Lk = Object.assign({}, Lb, { dailyKWh: q.dailyKWh / k, peakKW: q.peakKW / k });
-        const s = Object.assign({}, sol, { panel: D.panels[ip].name, inverter: inv.name, battery: D.batteries[0].name, forcePanels: 0 });
-        S = solarDesign(Lk, s, db);
+        const s = Object.assign({}, sol, { panel: PAN[ip].name, inverter: inv.name, battery: BAT[0].name, forcePanels: 0 });
+        S = solarDesign(Lk, s, dbQ);
         [ser, par] = shape(S);
-        if (ser * par !== S.panels) { s.forcePanels = ser * par; S = solarDesign(Lk, s, db); [ser, par] = shape(S); }
-        const okBattA = Lk.peakKW * 1000 / (minNomV * 0.95) <= inv.maxBattA;
+        if (ser * par !== S.panels) { s.forcePanels = ser * par; S = solarDesign(Lk, s, dbQ); [ser, par] = shape(S); }
+        const okBattA = !needBatt || BAT.some((b, j) => okV[j] && Lk.peakKW * 1000 / (b.nomV * 0.95) <= inv.maxBattA);
         if (S.invCheck === 'PASS' && S.stringCheck === 'PASS' && S.pvCurrentCheck === 'PASS' && okBattA) { found = true; break; }
         const p = [];
         if (S.invCheck !== 'PASS') p.push('inverter too small');
@@ -2296,27 +2336,34 @@ function quickSolarSizing(inp, db) {
         if (!okBattA) p.push('battery current');
         why = p.join(', ');
       }
-      if (!found) { Q.candidates.push([D.panels[ip].name, inv.name, '-', '-', '-', '-', 'No fit up to 6 blocks: ' + why]); continue; }
-      const cost = k * (S.panels * D.panels[ip].price + inv.price);
-      Q.candidates.push([D.panels[ip].name, inv.name, k, ser + ' x ' + par, k * S.panels, cost, 'PASS']);
-      if (!best || cost < best.cost - 1e-9 || (Math.abs(cost - best.cost) < 1e-9 && k * S.panels < best.k * best.S.panels)) best = { k, S, ser, par, ip, iv, cost };
+      if (!found) { Q.candidates.push([PAN[ip].name, inv.name, '-', '-', '-', '-', 'No fit up to ' + maxBlocks + ' blocks: ' + why]); continue; }
+      const cost = k * (S.panels * PAN[ip].price + inv.price);
+      // ranking: (1) at most 3 inverters in parallel, (2) market items before generic sizes, (3) cost, (4) fewer panels
+      const nGen = (genP[ip] ? 1 : 0) + (genI[iv] ? 1 : 0);
+      const key = [k > maxPreferred ? 1 : 0, nGen, cost, k * S.panels];
+      Q.candidates.push([PAN[ip].name, inv.name, k, ser + ' x ' + par, k * S.panels, cost, 'PASS']);
+      if (!best || keyLess(key, best.key)) best = { k, S, ser, par, ip, iv, cost, key };
     }
   }
   if (!best) {
-    Q.message = 'No panel + inverter pair in the database can carry this load (even with 6 inverters in parallel). Check the phase, or add a larger inverter on Prices & quotes.';
+    Q.message = 'No panel + inverter pair can carry this load, even with ' + maxBlocks + ' inverters in parallel. For a load this large use a three-phase supply, or add a larger inverter to loadDatabase.m.';
     return Q;
   }
-  const k = best.k, S = best.S, pan = D.panels[best.ip], inv = D.inverters[best.iv];
+  const k = best.k, S = best.S, pan = PAN[best.ip], inv = INV[best.iv];
+  // battery: only batteries whose voltage suits the chosen inverter; market batteries first, then the cheapest
   const eCrit = q.dailyKWh * q.critShare * q.backupH / 24, eReq = eCrit / 0.95;
   let bestB = null;
-  for (let ib = 0; ib < D.batteries.length; ib++) {
-    const bat = D.batteries[ib];
-    if (q.backupH <= 0 || eReq <= 0) { Q.battCandidates.push([bat.name, 0, 0, 0, 'No backup asked']); continue; }
+  for (let ib = 0; ib < BAT.length; ib++) {
+    const bat = BAT[ib];
+    if (!needBatt || eReq <= 0) { Q.battCandidates.push([bat.name, 0, 0, 0, 'No backup asked']); continue; }
+    if (bat.nomV < inv.battVmin || bat.nomV > inv.battVmax) { Q.battCandidates.push([bat.name, '-', '-', '-', 'Voltage does not suit the inverter']); continue; }
     const iB = q.peakKW * 1000 / (bat.nomV * 0.95);
+    if (iB / k > inv.maxBattA) { Q.battCandidates.push([bat.name, '-', '-', '-', 'Peak current above the inverter battery limit']); continue; }
     const nE = Math.ceil(eReq / bat.usableKWh - 1e-9), nI = Math.ceil(iB / bat.maxDischA - 1e-9), n = Math.max(nE, nI, 1);
     const cost = n * bat.price;
     Q.battCandidates.push([bat.name, n, n * bat.usableKWh, cost, nI > nE ? 'PASS (count set by peak current)' : 'PASS']);
-    if (!bestB || cost < bestB.cost - 1e-9) bestB = { ib, n, cost };
+    const g = genB[ib] ? 1 : 0;
+    if (!bestB || g < bestB.gen || (g === bestB.gen && cost < bestB.cost - 1e-9)) bestB = { ib, n, cost, gen: g };
   }
   Object.assign(Q, { ok: true, nInv: k, series: best.ser, parallel: best.par, panels: k * S.panels, reqKWp: k * S.reqKWp, psh: S.psh,
     footprint: k * S.footprint, footprintPerPanel: S.footprintPerPanel, annualGen: k * S.annualGen, panel: pan, inverter: inv,
@@ -2327,16 +2374,25 @@ function quickSolarSizing(inp, db) {
   Q.vocString = best.ser * pan.voc * (1 + pan.betaVoc * (sol.ambientMin - 25));
   Q.iArray = best.par * pan.imp;
   let bCost = 0;
-  if (bestB) { Q.battery = D.batteries[bestB.ib]; Q.battUnits = bestB.n; Q.battKWh = bestB.n * Q.battery.nomKWh; Q.battUsableKWh = bestB.n * Q.battery.usableKWh; bCost = bestB.cost; }
+  if (bestB) { Q.battery = BAT[bestB.ib]; Q.battUnits = bestB.n; Q.battKWh = bestB.n * Q.battery.nomKWh; Q.battUsableKWh = bestB.n * Q.battery.usableKWh; bCost = bestB.cost; }
   Q.costLines = [['PV panels', Q.panels, pan.price], ['Hybrid inverter', k, inv.price]];
   if (Q.battUnits > 0) Q.costLines.push(['Battery', Q.battUnits, Q.battery.price]);
   Q.equipmentCost = best.cost + bCost;
+  Q.genericPanel = genP[best.ip]; Q.genericInverter = genI[best.iv]; Q.genericBattery = !!bestB && genB[bestB.ib];
+  Q.usesGeneric = Q.genericPanel || Q.genericInverter || Q.genericBattery;
+  Q.note = Q.usesGeneric ? 'No market item in the database fits this load with 3 inverters or fewer, so GENERIC sizes are used (typical specs, estimated prices). Ask suppliers for real models of the same size.' : '';
+  if (q.phase === 'Single phase' && q.peakKW > 15) Q.note = (Q.note + ' A peak above about 15 kW normally needs a three-phase supply; try Electrical supply = Three phase.').trim();
   const arr = k === 1 ? best.ser + ' in series x ' + best.par + ' in parallel = ' + Q.panels + ' panels'
     : k + ' arrays, each ' + best.ser + ' in series x ' + best.par + ' in parallel = ' + Q.panels + ' panels';
-  const invTxt = k === 1 ? '1 x ' + inv.name + ' (' + inv.acKW.toFixed(0) + ' kW, ' + inv.phase + ')'
-    : k + ' x ' + inv.name + ' in parallel (' + inv.acKW.toFixed(0) + ' kW each, ' + inv.phase + ')';
+  const invTxt = k === 1 ? '1 x ' + inv.name + ' (' + fx(inv.acKW, 0) + ' kW, ' + inv.phase + ')'
+    : k + ' x ' + inv.name + ' in parallel (' + fx(inv.acKW, 0) + ' kW each, ' + inv.phase + ')';
   const batTxt = Q.battUnits > 0 ? Q.battUnits + ' x ' + Q.battery.name + ' (' + Q.battery.chem + ') in parallel' : 'None (backup hours = 0)';
   Q.arrayText = arr; Q.inverterText = invTxt; Q.batteryText = batTxt;
+  const how = ['Market item from the database (retail snapshot price)', 'GENERIC size: typical specs for this class, estimated price - not a specific model'];
+  const g = x => (x ? 1 : 0);
+  const bV = Q.battUnits > 0 ? fx(Q.battery.nomV, 1) + ' V (inverter accepts ' + inv.battVmin + '-' + inv.battVmax + ' V)' : '-';
+  const costHow = Q.usesGeneric ? 'Includes ESTIMATED generic prices - not a quote; mounting, cabling and labour not included'
+    : 'Retail snapshot prices - not a quote; mounting, cabling and labour not included';
   Q.rows = [
     ['REQUIRED AREA', '', '', ''],
     ['Panel surface area', Q.panelArea, 'm²', 'N x panel length x width (flat-mounted area)'],
@@ -2348,19 +2404,22 @@ function quickSolarSizing(inp, db) {
     ['Strings in parallel', best.par, 'strings', 'Total panels / panels per string, within the inverter current limits'],
     ['Array', arr, '', 'Series x parallel'],
     ['Installed PV power', Q.kWp, 'kWp', 'N x panel rating - lecture s.191'],
-    ['String voltage (Vmp / cold Voc)', Q.vString.toFixed(0) + ' V / ' + Q.vocString.toFixed(0) + ' V', '', 'N_series x Vmp, N_series x Voc,cold'],
+    ['String voltage (Vmp / cold Voc)', fx(Q.vString, 0) + ' V / ' + fx(Q.vocString, 0) + ' V', '', 'N_series x Vmp, N_series x Voc,cold'],
     ['Array current (Imp)', Q.iArray, 'A', 'N_parallel x Imp (per inverter)'],
     ['Annual generation (estimate)', Q.annualGen, 'kWh/yr', 'kWp x monthly PSH x days x losses'],
     ['MINIMUM BATTERY BACKUP', '', '', ''],
-    ['Backup energy needed', eCrit, 'kWh', 'E = ' + q.dailyKWh.toFixed(1) + ' kWh/day x ' + (q.critShare * 100).toFixed(0) + ' % x ' + q.backupH + ' h / 24'],
+    ['Backup energy needed', eCrit, 'kWh', 'E = ' + fx(q.dailyKWh, 1) + ' kWh/day x ' + fx((q.critShare * 100), 0) + ' % x ' + q.backupH + ' h / 24'],
     ['Minimum usable battery energy', eReq, 'kWh', 'E / 0.95 (battery round-trip efficiency)'],
     ['Battery bank', batTxt, '', 'Units = max(ROUNDUP(E_usable / usable kWh per unit), ROUNDUP(peak current / max discharge current))'],
-    ['Installed battery (nominal / usable)', Q.battKWh.toFixed(1) + ' / ' + Q.battUsableKWh.toFixed(1) + ' kWh', '', 'Units x nominal kWh, units x usable kWh'],
+    ['Installed battery (nominal / usable)', fx(Q.battKWh, 1) + ' / ' + fx(Q.battUsableKWh, 1) + ' kWh', '', 'Units x nominal kWh, units x usable kWh'],
+    ['Battery voltage', bV, '', 'Must lie inside the inverter battery-voltage range'],
     ['RECOMMENDED EQUIPMENT', '', '', ''],
-    ['PV panel', pan.name + ' (' + pan.pmax.toFixed(0) + ' W)', '', 'Cheapest panel + inverter pair that passes every check'],
-    ['Inverter', invTxt, '', 'AC ' + inv.acKW.toFixed(0) + ' kW >= peak ' + (q.peakKW / k).toFixed(1) + ' kW per inverter; PV input ' + inv.maxPVkW.toFixed(1) + ' kWp max'],
-    ['Battery', batTxt, '', 'Cheapest bank that gives the minimum energy and carries the peak current'],
-    ['Equipment cost (panels + inverter + battery)', Q.equipmentCost, 'USD', 'Retail snapshot prices - not a quote; mounting, cabling and labour not included']];
+    ['PV panel', pan.name + ' (' + fx(pan.pmax, 0) + ' W)', '', how[g(Q.genericPanel)]],
+    ['Inverter', invTxt, '', how[g(Q.genericInverter)] + '. AC ' + fx(inv.acKW, 0) + ' kW >= peak ' + fx((q.peakKW / k), 1) + ' kW per inverter; PV input ' + fx(inv.maxPVkW, 1) + ' kWp max'],
+    ['Battery', batTxt, '', how[g(Q.genericBattery)]],
+    ['Equipment cost (panels + inverter + battery)', Q.equipmentCost, 'USD', costHow],
+    ['How the set is chosen', 'At most 3 inverters if possible; market items before generic sizes; then the lowest cost', '', 'Every set must pass every check']];
+  if (Q.note) Q.rows.push(['NOTE', Q.note, '', '']);
   return Q;
 }
 
@@ -3238,7 +3297,8 @@ function pageQuick() {
   const form = '<div class="form">' + QUICK.map(s => fieldHTML(s, 'q')).join('') + '</div>' +
     '<button class="big accent" id="btnQuickWizard" title="Copies the daily kWh, peak, city, phase and backup hours from step 1.">Use the load from my wizard answers</button>' +
     '<p class="small">Only solar + battery is sized here. Every panel, inverter and battery in the database is tried with the course equations (solarDesign); ' +
-    'the cheapest set that passes every check is recommended. Prices are a retail snapshot, not a quote.</p>';
+    'the set must pass every check; at most 3 inverters if possible, market items before GENERIC sizes, then the lowest cost. ' +
+    'Generic sizes (typical specs, estimated prices) cover loads too large for the market items. Prices are not quotes.</p>';
   let res;
   if (!Q.ok) res = '<p class="msg err">' + esc(Q.message) + '</p>';
   else {
@@ -3246,9 +3306,9 @@ function pageQuick() {
     const arrT = Q.nInv === 1 ? 'In series x in parallel: ' + Q.panels + ' panels, ' + fx(Q.kWp, 2) + ' kWp' : Q.nInv + ' arrays (one per inverter): ' + Q.panels + ' panels, ' + fx(Q.kWp, 2) + ' kWp';
     res = '<div class="kpis k4">' + kpi(fx(Q.footprint, 0) + ' m²', 'Required area with row spacing (panel surface ' + fx(Q.panelArea, 0) + ' m²)') + kpi(arrK, arrT) +
       kpi(fx(Q.battMinKWh, 1) + ' kWh', Q.battUnits > 0 ? 'Minimum usable battery; bank = ' + Q.battUnits + ' unit(s), ' + fx(Q.battUsableKWh, 1) + ' kWh usable' : 'No battery (backup hours = 0)') +
-      kpi('$' + L.fmtMoney(Q.equipmentCost), 'Panels + inverter + battery (retail snapshot, no installation)') + '</div>' +
+      kpi('$' + L.fmtMoney(Q.equipmentCost), Q.usesGeneric ? 'Panels + inverter + battery (ESTIMATED generic prices)' : 'Panels + inverter + battery (retail snapshot, no installation)') + '</div>' +
       table(['Recommended equipment', ''], [['PV panel', Q.panels + ' x ' + Q.panel.name + ' (' + Q.panel.pmax + ' W)'], ['Inverter', Q.inverterText], ['Battery', Q.batteryText]]) +
-      '<p class="note"><b>' + esc(fx(Q.input.dailyKWh, 1) + ' kWh/day and ' + fx(Q.input.peakKW, 1) + ' kW peak in ' + Q.input.city + ': ' + Q.arrayText + ', ' + Q.batteryText + '.') + '</b></p>';
+      '<p class="note"><b>' + esc(fx(Q.input.dailyKWh, 1) + ' kWh/day and ' + fx(Q.input.peakKW, 1) + ' kW peak in ' + Q.input.city + ': ' + Q.arrayText + ', ' + Q.batteryText + '.') + '</b></p>' + (Q.note ? '<p class="msg wrn"><b>NOTE:</b> ' + esc(Q.note) + '</p>' : '');
   }
   const rows = Q.rows.map(r => [r[0], quickCell(r[1]), r[2], r[3]]);
   return header('Quick Solar Sizing', 'Enter the load and the peak: get the area, the array (series x parallel), the minimum battery and the equipment', col('solar')) +
