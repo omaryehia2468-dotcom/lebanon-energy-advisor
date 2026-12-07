@@ -77,6 +77,7 @@ details.card summary { cursor: pointer; font-weight: 700; margin-bottom: 8px; }
 .kpi { background: #fff; border: 1px solid #B9C3CC; border-radius: 8px; padding: 10px 12px; }
 .kv { font-size: 21px; font-weight: 800; }
 .kt { font-size: 12px; color: #2C3943; }
+td.qhead { background: #FFE49A; font-weight: 700; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .tablewrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; background: #fff; }
@@ -387,6 +388,7 @@ function defaultInputs() {
     regime: 'Spring or pipeline (constant flow)', meanFlowLps: 12.6, canalMonths: [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0],
     hoursPerDay: 24, wireLenM: 40, wireVolts: 48, wireMM2: 25
   };
+  inp.quick = { dailyKWh: 30, peakKW: 6, city: 'Beirut', phase: 'Single phase', backupH: 12, critShare: 1 };   // Quick Solar Sizing page
   return inp;
 }
 
@@ -2244,7 +2246,126 @@ function uiTheme() {
   return C;
 }
 
+// ------------------------------------------------------------------ quickSolarSizing.m
+// Daily load + peak in -> area, series x parallel, minimum battery, recommended equipment (solar only).
+// Same equations as solarDesign; tries every panel / inverter (up to 6 identical blocks) / battery and keeps the cheapest set that passes.
+function quickSolarSizing(inp, db) {
+  const D = db.solar;
+  const d = { dailyKWh: NaN, peakKW: NaN, city: 'Beirut', phase: 'Single phase', backupH: 12, critShare: 1 };
+  const q = {};
+  for (const k in d) q[k] = (inp && inp[k] !== undefined && inp[k] !== null && inp[k] !== '') ? inp[k] : d[k];
+  const Q = { ok: false, message: '', input: q, nInv: 0, series: 0, parallel: 0, panels: 0, kWp: 0, reqKWp: 0, psh: 0, panelArea: 0, footprint: 0,
+    footprintPerPanel: 0, annualGen: 0, vString: 0, vocString: 0, iArray: 0, battMinKWh: 0, battCritKWh: 0, battUnits: 0, battKWh: 0, battUsableKWh: 0,
+    panel: null, inverter: null, battery: null, costLines: [], equipmentCost: 0, arrayText: '', inverterText: '', batteryText: '', rows: [], candidates: [], battCandidates: [] };
+  if (!(isFinite(q.dailyKWh) && q.dailyKWh > 0)) { Q.message = 'Enter a daily load above 0 kWh/day.'; return Q; }
+  if (!(isFinite(q.peakKW) && q.peakKW > 0)) { Q.message = 'Enter a peak load above 0 kW.'; return Q; }
+  if (q.peakKW < q.dailyKWh / 24 - 1e-9) {
+    Q.message = 'The peak (' + q.peakKW.toFixed(2) + ' kW) is below the average power (' + (q.dailyKWh / 24).toFixed(2) + ' kW = daily load / 24). The peak must be at least the average.';
+    return Q;
+  }
+  if (q.backupH < 0 || q.critShare < 0 || q.critShare > 1) { Q.message = 'Backup hours must be 0 or more, and the backup share between 0 and 1.'; return Q; }
+  const iC = idxOf(D.cities.map(c => c.name), q.city);
+  const base = LEA.defaultInputs();
+  const sol = Object.assign({}, base.solar, { location: q.city, phase: q.phase, area: Infinity, ambientMin: D.cities[iC].minAmbient, autonomyH: 0, critShare: q.critShare });
+  const Lb = Object.assign({}, base.load, { method: 'Direct daily kWh' });
+  const shape = S => {
+    let m = /^(\d+) \+ \d+ modules across (\d+) strings$/.exec(S.stringText);
+    if (m) return [+m[1], +m[2]];
+    m = /^(\d+) modules in 1 string$/.exec(S.stringText);
+    return [+m[1], 1];
+  };
+  const minNomV = Math.min.apply(null, D.batteries.map(b => b.nomV));
+  let best = null;
+  for (let ip = 0; ip < D.panels.length; ip++) {
+    for (let iv = 0; iv < D.inverters.length; iv++) {
+      const inv = D.inverters[iv];
+      if (inv.phase !== q.phase) { Q.candidates.push([D.panels[ip].name, inv.name, '-', '-', '-', '-', 'Wrong phase']); continue; }
+      let found = false, why = '', k, S, ser, par;
+      for (k = 1; k <= 6; k++) {
+        const Lk = Object.assign({}, Lb, { dailyKWh: q.dailyKWh / k, peakKW: q.peakKW / k });
+        const s = Object.assign({}, sol, { panel: D.panels[ip].name, inverter: inv.name, battery: D.batteries[0].name, forcePanels: 0 });
+        S = solarDesign(Lk, s, db);
+        [ser, par] = shape(S);
+        if (ser * par !== S.panels) { s.forcePanels = ser * par; S = solarDesign(Lk, s, db); [ser, par] = shape(S); }
+        const okBattA = Lk.peakKW * 1000 / (minNomV * 0.95) <= inv.maxBattA;
+        if (S.invCheck === 'PASS' && S.stringCheck === 'PASS' && S.pvCurrentCheck === 'PASS' && okBattA) { found = true; break; }
+        const p = [];
+        if (S.invCheck !== 'PASS') p.push('inverter too small');
+        if (S.stringCheck !== 'PASS') p.push('string voltage');
+        if (S.pvCurrentCheck !== 'PASS') p.push('PV current');
+        if (!okBattA) p.push('battery current');
+        why = p.join(', ');
+      }
+      if (!found) { Q.candidates.push([D.panels[ip].name, inv.name, '-', '-', '-', '-', 'No fit up to 6 blocks: ' + why]); continue; }
+      const cost = k * (S.panels * D.panels[ip].price + inv.price);
+      Q.candidates.push([D.panels[ip].name, inv.name, k, ser + ' x ' + par, k * S.panels, cost, 'PASS']);
+      if (!best || cost < best.cost - 1e-9 || (Math.abs(cost - best.cost) < 1e-9 && k * S.panels < best.k * best.S.panels)) best = { k, S, ser, par, ip, iv, cost };
+    }
+  }
+  if (!best) {
+    Q.message = 'No panel + inverter pair in the database can carry this load (even with 6 inverters in parallel). Check the phase, or add a larger inverter on Prices & quotes.';
+    return Q;
+  }
+  const k = best.k, S = best.S, pan = D.panels[best.ip], inv = D.inverters[best.iv];
+  const eCrit = q.dailyKWh * q.critShare * q.backupH / 24, eReq = eCrit / 0.95;
+  let bestB = null;
+  for (let ib = 0; ib < D.batteries.length; ib++) {
+    const bat = D.batteries[ib];
+    if (q.backupH <= 0 || eReq <= 0) { Q.battCandidates.push([bat.name, 0, 0, 0, 'No backup asked']); continue; }
+    const iB = q.peakKW * 1000 / (bat.nomV * 0.95);
+    const nE = Math.ceil(eReq / bat.usableKWh - 1e-9), nI = Math.ceil(iB / bat.maxDischA - 1e-9), n = Math.max(nE, nI, 1);
+    const cost = n * bat.price;
+    Q.battCandidates.push([bat.name, n, n * bat.usableKWh, cost, nI > nE ? 'PASS (count set by peak current)' : 'PASS']);
+    if (!bestB || cost < bestB.cost - 1e-9) bestB = { ib, n, cost };
+  }
+  Object.assign(Q, { ok: true, nInv: k, series: best.ser, parallel: best.par, panels: k * S.panels, reqKWp: k * S.reqKWp, psh: S.psh,
+    footprint: k * S.footprint, footprintPerPanel: S.footprintPerPanel, annualGen: k * S.annualGen, panel: pan, inverter: inv,
+    battMinKWh: eReq, battCritKWh: eCrit });
+  Q.kWp = Q.panels * pan.pmax / 1000;
+  Q.panelArea = Q.panels * pan.length * pan.width;
+  Q.vString = best.ser * pan.vmp;
+  Q.vocString = best.ser * pan.voc * (1 + pan.betaVoc * (sol.ambientMin - 25));
+  Q.iArray = best.par * pan.imp;
+  let bCost = 0;
+  if (bestB) { Q.battery = D.batteries[bestB.ib]; Q.battUnits = bestB.n; Q.battKWh = bestB.n * Q.battery.nomKWh; Q.battUsableKWh = bestB.n * Q.battery.usableKWh; bCost = bestB.cost; }
+  Q.costLines = [['PV panels', Q.panels, pan.price], ['Hybrid inverter', k, inv.price]];
+  if (Q.battUnits > 0) Q.costLines.push(['Battery', Q.battUnits, Q.battery.price]);
+  Q.equipmentCost = best.cost + bCost;
+  const arr = k === 1 ? best.ser + ' in series x ' + best.par + ' in parallel = ' + Q.panels + ' panels'
+    : k + ' arrays, each ' + best.ser + ' in series x ' + best.par + ' in parallel = ' + Q.panels + ' panels';
+  const invTxt = k === 1 ? '1 x ' + inv.name + ' (' + inv.acKW.toFixed(0) + ' kW, ' + inv.phase + ')'
+    : k + ' x ' + inv.name + ' in parallel (' + inv.acKW.toFixed(0) + ' kW each, ' + inv.phase + ')';
+  const batTxt = Q.battUnits > 0 ? Q.battUnits + ' x ' + Q.battery.name + ' (' + Q.battery.chem + ') in parallel' : 'None (backup hours = 0)';
+  Q.arrayText = arr; Q.inverterText = invTxt; Q.batteryText = batTxt;
+  Q.rows = [
+    ['REQUIRED AREA', '', '', ''],
+    ['Panel surface area', Q.panelArea, 'm²', 'N x panel length x width (flat-mounted area)'],
+    ['Roof / ground footprint (with row spacing)', Q.footprint, 'm²', 'N x W x (L cos 30° + winter-noon shadow) - lecture s.179-180'],
+    ['ARRAY SIZE', '', '', ''],
+    ['Required PV power', Q.reqKWp, 'kWp', 'P = E_day / (PSH x η_sys) - lecture s.188'],
+    ['Peak sun hours (annual average)', Q.psh, 'h/day', 'LCEC zone GHI x transposition factor x solar access - lecture s.183-185'],
+    ['Panels in series (per string)', best.ser, 'panels', 'Inside the inverter MPPT window and below its max DC voltage (cold Voc)'],
+    ['Strings in parallel', best.par, 'strings', 'Total panels / panels per string, within the inverter current limits'],
+    ['Array', arr, '', 'Series x parallel'],
+    ['Installed PV power', Q.kWp, 'kWp', 'N x panel rating - lecture s.191'],
+    ['String voltage (Vmp / cold Voc)', Q.vString.toFixed(0) + ' V / ' + Q.vocString.toFixed(0) + ' V', '', 'N_series x Vmp, N_series x Voc,cold'],
+    ['Array current (Imp)', Q.iArray, 'A', 'N_parallel x Imp (per inverter)'],
+    ['Annual generation (estimate)', Q.annualGen, 'kWh/yr', 'kWp x monthly PSH x days x losses'],
+    ['MINIMUM BATTERY BACKUP', '', '', ''],
+    ['Backup energy needed', eCrit, 'kWh', 'E = ' + q.dailyKWh.toFixed(1) + ' kWh/day x ' + (q.critShare * 100).toFixed(0) + ' % x ' + q.backupH + ' h / 24'],
+    ['Minimum usable battery energy', eReq, 'kWh', 'E / 0.95 (battery round-trip efficiency)'],
+    ['Battery bank', batTxt, '', 'Units = max(ROUNDUP(E_usable / usable kWh per unit), ROUNDUP(peak current / max discharge current))'],
+    ['Installed battery (nominal / usable)', Q.battKWh.toFixed(1) + ' / ' + Q.battUsableKWh.toFixed(1) + ' kWh', '', 'Units x nominal kWh, units x usable kWh'],
+    ['RECOMMENDED EQUIPMENT', '', '', ''],
+    ['PV panel', pan.name + ' (' + pan.pmax.toFixed(0) + ' W)', '', 'Cheapest panel + inverter pair that passes every check'],
+    ['Inverter', invTxt, '', 'AC ' + inv.acKW.toFixed(0) + ' kW >= peak ' + (q.peakKW / k).toFixed(1) + ' kW per inverter; PV input ' + inv.maxPVkW.toFixed(1) + ' kWp max'],
+    ['Battery', batTxt, '', 'Cheapest bank that gives the minimum energy and carries the peak current'],
+    ['Equipment cost (panels + inverter + battery)', Q.equipmentCost, 'USD', 'Retail snapshot prices - not a quote; mounting, cabling and labour not included']];
+  return Q;
+}
+
 Object.assign(LEA, {
+  quickSolarSizing,
   EPS, DM, MN, idxOf, dayOfYear, clone, moneyStr, gfmt, mfix,
   loadDemand, solarDesign, windDesign, biomassDesign, hydroDesign, hydroAffinity, pvShape24, parseHourSchedule, advisorContext,
   simulateEnergy, energyCosts, financeModel, sensitivityTable, validateAdvisorInputs, energyAdvisor, rankAdvisor,
@@ -2500,6 +2621,13 @@ function reportSheets(R, sel, P, inp, db) {
   sh.push({ name: 'Solar cost', rows: costSheet(S.costLines) });
   sh.push({ name: 'Wind cost', rows: costSheet(W.costLines) });
   sh.push({ name: 'Biomass cost', rows: costSheet(B.costLines) });
+  const Q = inp.quick ? LEA.quickSolarSizing(inp.quick, db) : null;
+  if (Q && Q.ok) {
+    const qi = Q.input;
+    sh.push({ name: 'Quick solar sizing', rows: [['Quick solar sizing', '', '', ''], ['Daily load (kWh/day)', qi.dailyKWh, '', ''], ['Peak load (kW)', qi.peakKW, '', ''],
+      ['Location', qi.city, '', ''], ['Supply', qi.phase, '', ''], ['Backup (h)', qi.backupH, '', ''], ['Share of load on backup', qi.critShare, '', ''],
+      ['Result', 'Value', 'Unit', 'How it is found']].concat(Q.rows) });
+  }
   return sh;
 }
 
@@ -2703,7 +2831,7 @@ function priorityBar() {
 
 // ------------------------------------------------------------------------------------------------ navigation
 const NAV = [['home', 'Home - start here'], ['-', 'THE 4 STEPS (follow in order)'], ['wizard', '1   Answer questions'], ['rec', '2   My Recommendation'],
-  ['compare', '3   Compare Options'], ['graphs', '4   Graphs & Savings'], ['-', 'ADVANCED (optional)'], ['solar', 'Solar PV'], ['wind', 'Wind'], ['bio', 'Biomass'],
+  ['compare', '3   Compare Options'], ['graphs', '4   Graphs & Savings'], ['-', 'QUICK TOOL'], ['quick', 'Quick Solar Sizing'], ['-', 'ADVANCED (optional)'], ['solar', 'Solar PV'], ['wind', 'Wind'], ['bio', 'Biomass'],
   ['hydro', 'Hydro'], ['prices', 'Prices & quotes'], ['-', 'INFORMATION'], ['hydroLb', 'Hydro in Lebanon'], ['about', 'Sources & About']];
 function buildNav() {
   $('#nav').innerHTML = '<div class="brand">LEBANON<br>ENERGY ADVISOR</div>' + NAV.map(n => n[0] === '-' ? '<div class="navhead">' + esc(n[1]) + '</div>' :
@@ -2763,7 +2891,9 @@ function setPriority(name) {
 }
 function loadPreset(name, runNow) {
   app.P = L.advisorDefaults(name);
+  const keepQuick = app.inp && app.inp.quick;
   app.inp = L.defaultInputs();
+  if (keepQuick) app.inp.quick = keepQuick;
   app.inp.load = app.P.load;
   app.R = null; app.sel = -1; app.status = 'Not run yet.';
   syncAdvancedFromWizard();
@@ -3093,6 +3223,46 @@ function pageEng(kind) {
     '<div class="two">' + card('Inputs', form) + '<div>' + card('Results', res) + (chart ? '<figure class="chartcell">' + chart + '</figure>' : '') + '</div></div>' +
     card('Calculation steps', table(['Parameter', 'Value', 'Formula', 'Source'], steps.map(s => [s[0], L.fmtNum(s[1]), s[2], s[3]]))) + '</div>';
 }
+// ------------------------------------------------------------------------------------------------ Quick Solar Sizing
+const QUICK = [
+  F('numeric', 'inp.quick.dailyKWh', 'Daily energy use (kWh/day)', 'Average energy used in one day.', { min: 0, step: 0.5 }),
+  F('numeric', 'inp.quick.peakKW', 'Peak load (kW)', 'Highest power running at the same time. Sizes the inverter and the battery current.', { min: 0, step: 0.1 }),
+  F('dropdown', 'inp.quick.city', 'Location', 'Sets the sun hours (LCEC measured zone) and the coldest temperature for the string voltage.', { items: db.solar.cities.map(c => c.name) }),
+  F('dropdown', 'inp.quick.phase', 'Electrical supply', 'The inverter must match the supply.', { items: ['Single phase', 'Three phase'] }),
+  F('numeric', 'inp.quick.backupH', 'Battery backup (hours)', 'How long the battery must carry the load with no sun and no grid. 0 = no battery.', { min: 0, max: 240, step: 1 }),
+  F('numeric', 'inp.quick.critShare', 'Share of the load on backup (0-1)', '1 = the whole load; 0.5 = only half the load (critical loads) during backup.', { min: 0, max: 1, step: 0.05 })];
+function quickCell(v) { return typeof v === 'number' ? (Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : v.toFixed(2)) : String(v); }
+function pageQuick() {
+  const Q = L.quickSolarSizing(app.inp.quick, app.db);
+  app.quick = Q;
+  const form = '<div class="form">' + QUICK.map(s => fieldHTML(s, 'q')).join('') + '</div>' +
+    '<button class="big accent" id="btnQuickWizard" title="Copies the daily kWh, peak, city, phase and backup hours from step 1.">Use the load from my wizard answers</button>' +
+    '<p class="small">Only solar + battery is sized here. Every panel, inverter and battery in the database is tried with the course equations (solarDesign); ' +
+    'the cheapest set that passes every check is recommended. Prices are a retail snapshot, not a quote.</p>';
+  let res;
+  if (!Q.ok) res = '<p class="msg err">' + esc(Q.message) + '</p>';
+  else {
+    const arrK = Q.nInv === 1 ? Q.series + ' S x ' + Q.parallel + ' P' : Q.nInv + ' x (' + Q.series + 'S x ' + Q.parallel + 'P)';
+    const arrT = Q.nInv === 1 ? 'In series x in parallel: ' + Q.panels + ' panels, ' + fx(Q.kWp, 2) + ' kWp' : Q.nInv + ' arrays (one per inverter): ' + Q.panels + ' panels, ' + fx(Q.kWp, 2) + ' kWp';
+    res = '<div class="kpis k4">' + kpi(fx(Q.footprint, 0) + ' m²', 'Required area with row spacing (panel surface ' + fx(Q.panelArea, 0) + ' m²)') + kpi(arrK, arrT) +
+      kpi(fx(Q.battMinKWh, 1) + ' kWh', Q.battUnits > 0 ? 'Minimum usable battery; bank = ' + Q.battUnits + ' unit(s), ' + fx(Q.battUsableKWh, 1) + ' kWh usable' : 'No battery (backup hours = 0)') +
+      kpi('$' + L.fmtMoney(Q.equipmentCost), 'Panels + inverter + battery (retail snapshot, no installation)') + '</div>' +
+      table(['Recommended equipment', ''], [['PV panel', Q.panels + ' x ' + Q.panel.name + ' (' + Q.panel.pmax + ' W)'], ['Inverter', Q.inverterText], ['Battery', Q.batteryText]]) +
+      '<p class="note"><b>' + esc(fx(Q.input.dailyKWh, 1) + ' kWh/day and ' + fx(Q.input.peakKW, 1) + ' kW peak in ' + Q.input.city + ': ' + Q.arrayText + ', ' + Q.batteryText + '.') + '</b></p>';
+  }
+  const rows = Q.rows.map(r => [r[0], quickCell(r[1]), r[2], r[3]]);
+  return header('Quick Solar Sizing', 'Enter the load and the peak: get the area, the array (series x parallel), the minimum battery and the equipment', col('solar')) +
+    '<div class="pad"><div class="two">' + card('Your load', form) + card('Result', res) + '</div>' +
+    (Q.ok ? card('Results', table(['Result', 'Value', 'Unit', 'How it is found'], rows, { cellCls: (i) => (rows[i][1] === '' ? 'qhead' : '') })) : '') +
+    card('Equipment tried', table(['Panel', 'Inverter', 'Inverters', 'Array (S x P)', 'Panels', 'PV + inverter (USD)', 'Result'], Q.candidates.map(r => r.map(quickCell)),
+      { cellCls: (i, j, c) => (j === 6 ? (c === 'PASS' ? 'okc' : 'badc') : '') }) +
+      table(['Battery', 'Units', 'Usable kWh', 'Cost (USD)', 'Result'], Q.battCandidates.map(r => r.map(quickCell)), { cellCls: (i, j, c) => (j === 4 && /^PASS/.test(c) ? 'okc' : '') })) + '</div>';
+}
+function quickFromWizard() {
+  const ld = L.loadDemand(app.inp.load);
+  Object.assign(app.inp.quick, { dailyKWh: Math.round(ld.dailyKWh * 100) / 100, peakKW: ld.peakKW, city: app.P.site.city, phase: app.P.site.phase, backupH: app.P.backup.hours });
+  render();
+}
 function pagePrices() {
   const pr = L.priceRows(app.db);
   const rows = pr.d.map((r, i) => '<tr><td>' + esc(r[0]) + '</td><td>' + esc(r[1]) + '</td><td><input type="number" step="any" data-price="' + i + '" value="' + r[2] + '"></td><td><input type="text" data-pstatus="' + i + '" value="' + esc(r[3]) + '"></td><td>' + esc(r[4]) + '</td></tr>').join('');
@@ -3147,7 +3317,7 @@ function exportReport() {
 // ------------------------------------------------------------------------------------------------ render + events
 function render() {
   const pages = { home: pageHome, wizard: pageWizard, rec: pageRec, compare: pageCompare, graphs: pageGraphs, solar: () => pageEng('solar'), wind: () => pageEng('wind'),
-    bio: () => pageEng('bio'), hydro: () => pageEng('hydro'), prices: pagePrices, hydroLb: pageHydroLb, about: pageAbout };
+    bio: () => pageEng('bio'), hydro: () => pageEng('hydro'), quick: pageQuick, prices: pagePrices, hydroLb: pageHydroLb, about: pageAbout };
   const sy = window.scrollY;
   $('#main').innerHTML = (pages[app.page] || pageHome)();
   if (app.page === 'wizard') refreshWizardSide();
@@ -3193,6 +3363,7 @@ function onClick(e) {
   if (b.dataset.ltab !== undefined) { app.inp.load.method = ['Direct daily kWh', 'Monthly bills', 'Appliance table'][+b.dataset.ltab]; afterWizardEdit('load.method'); render(); return; }
   if (b.id === 'btnRun') { runAdvisor(false); return; }
   if (b.id === 'btnLoadPreset') { loadPreset($('#presetSel').value, false); return; }
+  if (b.id === 'btnQuickWizard') { quickFromWizard(); return; }
   if (b.id === 'btnExport') { exportReport(); return; }
   if (b.id === 'btnReset') { if (confirm('Reset every input to the Beirut Apartment example?')) { app.db = L.loadDatabase(); loadPreset('Beirut Apartment', false); } return; }
 }
